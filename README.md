@@ -1,14 +1,14 @@
 # bound-udp-ext
 
 Extensions to bound UDP proxying in HTTP for proxies and tunnels: the Internet-Drafts, a reference
-implementation in Rust, and (planned) a Chromium patch.
+implementation in Rust, and a Chromium patch with a client of the protocol.
 
 | Path | What |
 |---|---|
 | `draft-shkret-masque-bound-udp-ext.md` | The protocol: host name targets resolved by the proxy, datagrams held while a name resolves, CONTEXT_ERROR and CONTEXT_ADDRESS, NAT behaviour, idle timeout, resumption, SOCKS5 mapping, chained proxies. Standards Track, targeting the IETF MASQUE working group. |
 | `draft-shkret-masque-bound-udp-motivation.md` | Why: how the extensions came about, why CONNECT-UDP (RFC 9298) and SOCKS5 UDP do not serve proxies, comparison, measurements. Informational. |
 | `rust/` | Reference client, server, SOCKS5 gateway and benchmarks (`bound-udp-ext`). The drafts' byte examples are its test vectors. |
-| `chromium/` | A patch for Chromium 158 with a client of the protocol (`MasqueUdpTunnel`); routing QUIC and WebRTC through it is planned. |
+| `chromium/` | A patch for Chromium 158 with a client of the protocol (`MasqueUdpTunnel`); which sockets use it is up to the embedder. |
 | `build.sh` | Builds the drafts. |
 
 Both drafts build on [draft-ietf-masque-connect-udp-listen](https://datatracker.ietf.org/doc/draft-ietf-masque-connect-udp-listen/)

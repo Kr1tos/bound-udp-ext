@@ -15,9 +15,9 @@ to the Chromium network stack, over plain HTTP/1.1.
 
 ## Scope
 
-This patch is the protocol only. Routing Chromium's QUIC sessions and WebRTC (P2P) UDP sockets through
-the tunnel, taking the proxy from the browser's proxy settings, and HTTPS proxies are left to the
-embedder; a patch with that integration is planned.
+The patch is the protocol only: a tunnel that an embedder opens and feeds. Which sockets go through
+it (QUIC sessions, WebRTC), where the proxy comes from, and how the connection to the proxy is secured
+are the embedder's decisions.
 
 ## Applying
 
