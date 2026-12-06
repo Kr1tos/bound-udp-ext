@@ -16,12 +16,18 @@ keyword:
 stand_alone: yes
 pi: [toc, sortrefs, symrefs]
 date: 2026-12-06
+venue:
+  group: "Multiplexed Application Substrate over QUIC Encryption"
+  type: "Working Group"
+  mail: "masque@ietf.org"
+  arch: "https://mailarchive.ietf.org/arch/browse/masque/"
+  github: "Kr1tos/bound-udp-ext"
 
 author:
   -
     fullname: Igor Shkret
     organization: ShardX
-    email: TBD
+    email: igor.shkret@shardx.com
 
 normative:
   RFC1123:
@@ -1181,16 +1187,16 @@ ShardX Proxy Client:
 
 Reference implementation:
 : A minimal client and server in Rust, written for this document, with
-  built-in benchmarks (directory `rust` of the repository that
-  holds this document). It implements the base protocol over HTTP/1.1 and every mechanism
+  built-in benchmarks (<https://github.com/Kr1tos/bound-udp-ext>,
+  directory `rust`). It implements the base protocol over HTTP/1.1 and every mechanism
   of this document, the SOCKS5 mapping of {{socks}} with reassembly of
   fragments, and a gateway for the chained-proxy measurements of
   {{MOTIVATION}}. The byte examples of {{examples}} are among its test
   vectors.
 
 Chromium patch:
-: A patch for Chromium 158 (directory `chromium` of the repository that
-  holds this document) that adds a client of the base protocol and of
+: A patch for Chromium 158 (<https://github.com/Kr1tos/bound-udp-ext>,
+  directory `chromium`) that adds a client of the base protocol and of
   host name registrations over HTTP/1.1 to the network stack:
   `MasqueUdpProxy` configures the proxy and probes it, and
   `MasqueUdpTunnel` opens a tunnel, registers targets by address or by

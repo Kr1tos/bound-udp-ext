@@ -16,12 +16,18 @@ keyword:
 stand_alone: yes
 pi: [toc, sortrefs, symrefs]
 date: 2026-12-06
+venue:
+  group: "Multiplexed Application Substrate over QUIC Encryption"
+  type: "Working Group"
+  mail: "masque@ietf.org"
+  arch: "https://mailarchive.ietf.org/arch/browse/masque/"
+  github: "Kr1tos/bound-udp-ext"
 
 author:
   -
     fullname: Igor Shkret
     organization: ShardX
-    email: TBD
+    email: igor.shkret@shardx.com
 
 normative:
   EXT:
