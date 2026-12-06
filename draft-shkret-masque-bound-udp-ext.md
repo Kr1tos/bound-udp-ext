@@ -15,7 +15,7 @@ keyword:
   - tunnel
 stand_alone: yes
 pi: [toc, sortrefs, symrefs]
-date: 2026-12-06
+date: 2026-12-07
 venue:
   group: "Multiplexed Application Substrate over QUIC Encryption"
   type: "Working Group"

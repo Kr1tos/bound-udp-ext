@@ -32,9 +32,11 @@ build() {
   for md in draft-*.md; do
     local name; name=$(docname "$md")
     echo "== $md -> out/$name.{xml,txt,html}"
-    KRAMDOWN_REFCACHEDIR="$PWD/out/refcache" "$kr" "$md" > "out/$name.xml"
-    # Warnings are shown; errors fail the build.
-    if ! (cd out && "$x2r" --quiet --text --html "$name.xml"); then rc=1; fi
+    KRAMDOWN_REFCACHEDIR="$PWD/out/refcache" "$kr" --v3 "$md" > "out/$name.raw.xml"
+    # Plain RFCXML v3 (no deprecated v2 elements), as idnits3 and the RFC Editor expect; this is
+    # the file to submit. Warnings are shown; errors fail the build.
+    if ! (cd out && "$x2r" --quiet --v2v3 "$name.raw.xml" -o "$name.xml" && rm "$name.raw.xml" \
+          && "$x2r" --quiet --text --html "$name.xml"); then rc=1; fi
     if command -v idnits >/dev/null; then idnits --nitcount "out/$name.txt" | tail -3 || true; fi
   done
   return $rc
