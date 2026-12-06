@@ -1,0 +1,1134 @@
+UDP bind client (draft-ietf-masque-connect-udp-listen-16, plus Connect-UDP-Bind-Hostnames)
+for Chromium 158.0.8127.88, plain HTTP/1.1. Adds net/socket/masque_udp_tunnel.{h,cc}, with
+coalesced capsule writes; wiring into UDP sockets is left to the embedder.
+
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1041,6 +1041,8 @@
+     "socket/delayed_stream_socket.cc",
+     "socket/delayed_stream_socket.h",
+     "socket/diff_serv_code_point.h",
++    "socket/masque_udp_tunnel.cc",
++    "socket/masque_udp_tunnel.h",
+     "socket/network_binding_client_socket_factory.cc",
+     "socket/network_binding_client_socket_factory.h",
+     "socket/next_proto.cc",
+--- /dev/null
++++ b/net/socket/masque_udp_tunnel.h
+@@ -0,0 +1,206 @@
++// UDP through an HTTP proxy: bound UDP proxying
++// (draft-ietf-masque-connect-udp-listen-16) over plain HTTP/1.1.  One tunnel
++// carries any number of targets as contexts (COMPRESSION_ASSIGN); a name goes
++// to the proxy with Connect-UDP-Bind-Hostnames and is resolved there.
++//
++// MasqueUdpProxy::Configure(host, port, user, pass) once on the network
++// sequence; IsReady() once the proxy answered the probe.  Then a
++// MasqueUdpTunnel per UDP socket: SendTo() datagrams, receive in on_datagram.
++
++#ifndef NET_SOCKET_MASQUE_UDP_TUNNEL_H_
++#define NET_SOCKET_MASQUE_UDP_TUNNEL_H_
++
++#include <cstdint>
++#include <deque>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/functional/callback.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "net/base/address_list.h"
++#include "net/base/completion_once_callback.h"
++#include "net/base/ip_endpoint.h"
++#include "net/base/net_export.h"
++#include "net/base/network_change_notifier.h"
++#include "net/dns/host_resolver.h"
++#include "net/log/net_log_with_source.h"
++
++namespace net {
++
++class DrainableIOBuffer;
++class IOBuffer;
++class MasqueProxyConnection;
++class MasqueUdpTunnel;
++class StreamSocket;
++
++// The HTTP proxy every tunnel goes through, and whether it does UDP bind.
++class NET_EXPORT MasqueUdpProxy
++    : public NetworkChangeNotifier::NetworkChangeObserver {
++ public:
++  enum class State { kProbing, kReady, kBackoff, kUnsupported };
++
++  // Network service sequence only.
++  static void Configure(std::string host,
++                        uint16_t port,
++                        std::string username,
++                        std::string password);
++  static void Clear();
++  static MasqueUdpProxy* Get();
++  static bool IsReady();
++
++  State state() const { return state_; }
++  const std::string& host() const { return host_; }
++  uint16_t port() const { return port_; }
++  bool hostnames() const { return hostnames_; }
++  const std::string& authorization() const { return authorization_; }
++  void GetAddresses(base::OnceCallback<void(int, const AddressList&)> callback);
++  // A connection to the proxy opened ahead of time, or null.
++  std::unique_ptr<StreamSocket> TakeWarmSocket();
++
++  ~MasqueUdpProxy() override;
++
++  void OnNetworkChanged(NetworkChangeNotifier::ConnectionType type) override;
++
++ private:
++  MasqueUdpProxy(std::string host,
++                 uint16_t port,
++                 std::string username,
++                 std::string password);
++  void StartProbe();
++  void OnProbeDone(int rv);
++  void Resolve();
++  void OnResolved(int rv);
++  void FinishResolve(int rv);
++  void TopUpWarm();
++  void OnWarmConnected(MasqueProxyConnection* connection,
++                       int rv,
++                       std::unique_ptr<StreamSocket> socket);
++
++  struct Warm {
++    Warm();
++    Warm(Warm&&);
++    Warm& operator=(Warm&&);
++    ~Warm();
++    std::unique_ptr<StreamSocket> socket;
++    base::TimeTicks since;
++  };
++
++  const std::string host_;
++  const uint16_t port_;
++  bool hostnames_ = false;
++  std::string authorization_;
++  State state_ = State::kProbing;
++  base::TimeDelta backoff_;
++  base::OneShotTimer retry_timer_;
++  std::unique_ptr<MasqueUdpTunnel> probe_;
++  int probe_failures_ = 0;
++  AddressList addresses_;
++  std::unique_ptr<HostResolver> resolver_;
++  std::unique_ptr<HostResolver::ResolveHostRequest> resolve_request_;
++  std::vector<base::OnceCallback<void(int, const AddressList&)>> waiting_;
++  std::vector<Warm> warm_;
++  std::vector<std::unique_ptr<MasqueProxyConnection>> warming_;
++  base::RepeatingTimer warm_timer_;
++  base::WeakPtrFactory<MasqueUdpProxy> weak_factory_{this};
++};
++
++// One bound UDP tunnel.  Connects on construction; what is sent before the
++// proxy answers waits, or follows the request at once when the proxy is known
++// to do bind.
++class NET_EXPORT MasqueUdpTunnel {
++ public:
++  // `peer`: the target of the context the datagram came in, or the sender
++  // named in an uncompressed one.
++  using DatagramCallback =
++      base::RepeatingCallback<void(const IPEndPoint& peer,
++                                   base::span<const uint8_t> payload)>;
++  // The proxy refused a target: blocked, not resolvable, too many.
++  using RefusedCallback = base::RepeatingCallback<void(const IPEndPoint& peer)>;
++
++  // `accept_any`: also receive from senders never sent to.
++  MasqueUdpTunnel(bool accept_any,
++                  const NetLogWithSource& net_log,
++                  CompletionOnceCallback on_open,
++                  DatagramCallback on_datagram,
++                  RefusedCallback on_refused,
++                  CompletionOnceCallback on_close);
++  MasqueUdpTunnel(const MasqueUdpTunnel&) = delete;
++  MasqueUdpTunnel& operator=(const MasqueUdpTunnel&) = delete;
++  ~MasqueUdpTunnel();
++
++  // `host` non-empty: the proxy resolves it and `peer` only names the context.
++  // OK when queued, an error for a refused target or a failed tunnel.
++  int SendTo(const IPEndPoint& peer,
++             const std::string& host,
++             base::span<const uint8_t> payload);
++  bool is_open() const { return state_ == State::kOpen; }
++  bool is_closed() const { return state_ == State::kClosed; }
++  bool hostnames() const { return hostnames_; }
++  // `Proxy-Public-Address` of the 101: where targets see the datagrams from.
++  const std::string& public_address() const { return public_address_; }
++
++ private:
++  enum class State { kConnecting, kHandshake, kOpen, kClosed };
++  struct Context {
++    uint64_t id = 0;
++    bool refused = false;
++  };
++
++  void OnConnected(int rv, std::unique_ptr<StreamSocket> socket);
++  void Start(std::unique_ptr<StreamSocket> socket);
++  bool CanWriteCapsules() const;
++  void Enqueue(std::vector<uint8_t> capsule, bool control);
++  void ScheduleWrite();
++  void OnWriteScheduled();
++  void DoWrite();
++  bool WriteSome();
++  void OnWriteDone(int rv);
++  void DoRead();
++  void OnReadDone(int rv);
++  bool HandleRead(int rv);
++  bool ParseResponse();
++  bool ParseCapsules();
++  void OnControl(uint64_t type, base::span<const uint8_t> body);
++  void Fail(int rv);
++
++  const bool accept_any_;
++  NetLogWithSource net_log_;
++  State state_ = State::kConnecting;
++  // Capsules follow the request without waiting for the 101; only once the
++  // proxy is known to do bind.
++  bool optimistic_ = false;
++  bool hostnames_ = false;
++  uint64_t uncompressed_id_ = 0;
++  uint64_t next_id_ = 2;
++  std::map<IPEndPoint, Context> contexts_;
++  std::map<uint64_t, IPEndPoint> peers_;
++  std::string public_address_;
++  CompletionOnceCallback on_open_;
++  DatagramCallback on_datagram_;
++  RefusedCallback on_refused_;
++  CompletionOnceCallback on_close_;
++  std::unique_ptr<MasqueProxyConnection> connection_;
++  std::unique_ptr<StreamSocket> socket_;
++  std::vector<uint8_t> request_;
++  std::deque<std::vector<uint8_t>> write_queue_;
++  size_t queued_bytes_ = 0;
++  scoped_refptr<DrainableIOBuffer> write_buf_;
++  bool write_scheduled_ = false;
++  base::TimeTicks window_start_;
++  int writes_in_window_ = 0;
++  scoped_refptr<IOBuffer> read_buf_;
++  std::vector<uint8_t> inbox_;
++  uint64_t skip_ = 0;
++  base::OneShotTimer handshake_timer_;
++  base::WeakPtrFactory<MasqueUdpTunnel> weak_factory_{this};
++};
++
++}  // namespace net
++
++#endif  // NET_SOCKET_MASQUE_UDP_TUNNEL_H_
+--- /dev/null
++++ b/net/socket/masque_udp_tunnel.cc
+@@ -0,0 +1,907 @@
++#include "net/socket/masque_udp_tunnel.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "net/base/host_port_pair.h"
++#include "net/base/io_buffer.h"
++#include "net/base/ip_address.h"
++#include "net/base/net_errors.h"
++#include "net/base/network_anonymization_key.h"
++#include "net/base/network_handle.h"
++#include "net/dns/public/dns_query_type.h"
++#include "net/socket/client_socket_factory.h"
++#include "net/socket/stream_socket.h"
++#include "net/socket/transport_client_socket.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++
++namespace net {
++
++namespace {
++
++constexpr char kRequestPath[] = "/.well-known/masque/udp/%2A/%2A/";
++constexpr uint64_t kCapsuleDatagram = 0x00;
++constexpr uint64_t kCompressionAssign = 0x11;
++constexpr uint64_t kCompressionAck = 0x12;
++constexpr uint64_t kCompressionClose = 0x13;
++// IP version of a host name registration (Connect-UDP-Bind-Hostnames).
++constexpr uint8_t kIpVersionHostname = 0xff;
++constexpr size_t kMaxDatagram = 65527;
++constexpr size_t kMaxContexts = 1000;
++constexpr size_t kMaxResponseHead = 16 * 1024;
++constexpr size_t kMaxQueuedBytes = 512 * 1024;
++constexpr int kReadSize = 32 * 1024;
++// Coalescing window: of the writes within it, the first kBurstWrites go out at
++// once and later ones wait for its end and go out together. Written one by one,
++// a burst would use up TCP's initial congestion window (counted in segments)
++// and its rest would wait a round trip; a lone datagram is not delayed.
++constexpr base::TimeDelta kCoalesce = base::Milliseconds(1);
++// Four segments leave room in the initial window (ten) for the rest of a burst.
++constexpr int kBurstWrites = 4;
++constexpr base::TimeDelta kHandshakeTimeout = base::Seconds(10);
++constexpr base::TimeDelta kFirstRetry = base::Seconds(1);
++constexpr base::TimeDelta kMaxRetry = base::Seconds(60);
++constexpr int kProbeAttempts = 3;
++// Connections to the proxy kept open ahead of time: a new tunnel then skips
++// the TCP handshake.
++constexpr size_t kWarmSpares = 2;
++constexpr base::TimeDelta kWarmMaxAge = base::Minutes(5);
++constexpr int kKeepAliveSeconds = 15;
++
++constexpr NetworkTrafficAnnotationTag kMasqueAnnotation =
++    DefineNetworkTrafficAnnotation("masque_udp_tunnel", R"(
++      semantics {
++        sender: "UDP bind tunnel"
++        description: "UDP datagrams carried through the configured HTTP "
++                     "proxy (draft-ietf-masque-connect-udp-listen)."
++        trigger: "A UDP session through an HTTP proxy."
++        data: "UDP payloads."
++        destination: OTHER
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Follows the proxy configuration."
++        policy_exception_justification: "Proxy traffic."
++      })");
++
++MasqueUdpProxy*& Instance() {
++  static MasqueUdpProxy* instance = nullptr;
++  return instance;
++}
++
++void PutVarint(std::vector<uint8_t>& out, uint64_t v) {
++  int bytes = 1;
++  uint8_t prefix = 0x00;
++  if (v >= (uint64_t{1} << 30)) {
++    bytes = 8;
++    prefix = 0xc0;
++  } else if (v >= (uint64_t{1} << 14)) {
++    bytes = 4;
++    prefix = 0x80;
++  } else if (v >= (uint64_t{1} << 6)) {
++    bytes = 2;
++    prefix = 0x40;
++  }
++  for (int i = bytes - 1; i >= 0; --i) {
++    uint8_t b = static_cast<uint8_t>(v >> (8 * i));
++    if (i == bytes - 1) {
++      b |= prefix;
++    }
++    out.push_back(b);
++  }
++}
++
++// Returns the encoded length, 0 when `in` holds only part of it.
++size_t GetVarint(base::span<const uint8_t> in, uint64_t* v) {
++  if (in.empty()) {
++    return 0;
++  }
++  const size_t len = size_t{1} << (in[0] >> 6);
++  if (in.size() < len) {
++    return 0;
++  }
++  uint64_t value = in[0] & 0x3f;
++  for (size_t i = 1; i < len; ++i) {
++    value = (value << 8) | in[i];
++  }
++  *v = value;
++  return len;
++}
++
++void PutAddress(std::vector<uint8_t>& out, const IPEndPoint& peer) {
++  out.push_back(peer.address().IsIPv4() ? 4 : 6);
++  auto bytes = peer.address().bytes();
++  out.insert(out.end(), bytes.begin(), bytes.end());
++  out.push_back(static_cast<uint8_t>(peer.port() >> 8));
++  out.push_back(static_cast<uint8_t>(peer.port()));
++}
++
++std::vector<uint8_t> Capsule(uint64_t type, base::span<const uint8_t> body) {
++  std::vector<uint8_t> capsule;
++  capsule.reserve(body.size() + 16);
++  PutVarint(capsule, type);
++  PutVarint(capsule, body.size());
++  capsule.insert(capsule.end(), body.begin(), body.end());
++  return capsule;
++}
++
++// A structured-field Boolean header set to true.
++bool HeaderTrue(const std::vector<std::pair<std::string, std::string>>& headers,
++                std::string_view name) {
++  for (const auto& [key, value] : headers) {
++    if (base::EqualsCaseInsensitiveASCII(key, name)) {
++      return base::TrimWhitespaceASCII(value.substr(0, value.find(';')),
++                                       base::TRIM_ALL) == "?1";
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++// Opens one TCP connection to the proxy.
++class MasqueProxyConnection {
++ public:
++  using Done = base::OnceCallback<void(int, std::unique_ptr<StreamSocket>)>;
++
++  explicit MasqueProxyConnection(const NetLogWithSource& net_log)
++      : net_log_(net_log) {}
++
++  void Start(Done done) {
++    done_ = std::move(done);
++    MasqueUdpProxy* proxy = MasqueUdpProxy::Get();
++    if (!proxy) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&MasqueProxyConnection::Finish,
++                         weak_factory_.GetWeakPtr(),
++                         ERR_PROXY_CONNECTION_FAILED, nullptr));
++      return;
++    }
++    proxy->GetAddresses(base::BindOnce(&MasqueProxyConnection::OnAddresses,
++                                       weak_factory_.GetWeakPtr()));
++  }
++
++ private:
++  void OnAddresses(int rv, const AddressList& addresses) {
++    if (rv != OK || !MasqueUdpProxy::Get()) {
++      Finish(rv != OK ? rv : ERR_PROXY_CONNECTION_FAILED, nullptr);
++      return;
++    }
++    tcp_ = ClientSocketFactory::GetDefaultFactory()->CreateTransportClientSocket(
++        addresses, handles::kInvalidNetworkHandle, nullptr, nullptr,
++        net_log_.net_log(), net_log_.source());
++    rv = tcp_->Connect(base::BindOnce(&MasqueProxyConnection::OnTcpConnected,
++                                      weak_factory_.GetWeakPtr()));
++    if (rv != ERR_IO_PENDING) {
++      OnTcpConnected(rv);
++    }
++  }
++
++  void OnTcpConnected(int rv) {
++    MasqueUdpProxy* proxy = MasqueUdpProxy::Get();
++    if (rv != OK || !proxy) {
++      Finish(rv != OK ? rv : ERR_PROXY_CONNECTION_FAILED, nullptr);
++      return;
++    }
++    // Capsules are small: none may wait for Nagle.
++    tcp_->SetNoDelay(true);
++    tcp_->SetKeepAlive(true, kKeepAliveSeconds);
++    Finish(OK, std::move(tcp_));
++  }
++
++  // May destroy `this`.
++  void Finish(int rv, std::unique_ptr<StreamSocket> socket) {
++    std::move(done_).Run(rv, std::move(socket));
++  }
++
++  NetLogWithSource net_log_;
++  Done done_;
++  std::unique_ptr<TransportClientSocket> tcp_;
++  base::WeakPtrFactory<MasqueProxyConnection> weak_factory_{this};
++};
++
++MasqueUdpProxy::Warm::Warm() = default;
++MasqueUdpProxy::Warm::Warm(Warm&&) = default;
++MasqueUdpProxy::Warm& MasqueUdpProxy::Warm::operator=(Warm&&) = default;
++MasqueUdpProxy::Warm::~Warm() = default;
++
++// static
++void MasqueUdpProxy::Configure(std::string host,
++                               uint16_t port,
++                               std::string username,
++                               std::string password) {
++  Clear();
++  Instance() = new MasqueUdpProxy(std::move(host), port, std::move(username),
++                                  std::move(password));
++  Instance()->StartProbe();
++}
++
++// static
++void MasqueUdpProxy::Clear() {
++  MasqueUdpProxy* old = Instance();
++  Instance() = nullptr;
++  delete old;
++}
++
++// static
++MasqueUdpProxy* MasqueUdpProxy::Get() {
++  return Instance();
++}
++
++// static
++bool MasqueUdpProxy::IsReady() {
++  return Instance() && Instance()->state_ == State::kReady;
++}
++
++MasqueUdpProxy::MasqueUdpProxy(std::string host,
++                               uint16_t port,
++                               std::string username,
++                               std::string password)
++    : host_(std::move(host)), port_(port), backoff_(kFirstRetry) {
++  if (!username.empty() || !password.empty()) {
++    const std::string pair = username + ":" + password;
++    authorization_ = "Basic " + base::Base64Encode(base::as_byte_span(pair));
++  }
++  IPAddress literal;
++  if (literal.AssignFromIPLiteral(host_)) {
++    addresses_ = AddressList(IPEndPoint(literal, port_));
++  }
++  NetworkChangeNotifier::AddNetworkChangeObserver(this);
++}
++
++MasqueUdpProxy::~MasqueUdpProxy() {
++  NetworkChangeNotifier::RemoveNetworkChangeObserver(this);
++  weak_factory_.InvalidateWeakPtrs();
++  probe_.reset();
++  warming_.clear();
++  warm_.clear();
++  for (auto& callback : waiting_) {
++    std::move(callback).Run(ERR_ABORTED, AddressList());
++  }
++}
++
++void MasqueUdpProxy::GetAddresses(
++    base::OnceCallback<void(int, const AddressList&)> callback) {
++  if (!addresses_.empty()) {
++    std::move(callback).Run(OK, addresses_);
++    return;
++  }
++  waiting_.push_back(std::move(callback));
++  if (!resolve_request_) {
++    Resolve();
++  }
++}
++
++void MasqueUdpProxy::Resolve() {
++  if (!resolver_) {
++    resolver_ = HostResolver::CreateStandaloneResolver(nullptr);
++  }
++  HostResolver::ResolveHostParameters params;
++  params.dns_query_type = DnsQueryType::UNSPECIFIED;
++  resolve_request_ = resolver_->CreateRequest(
++      HostPortPair(host_, port_), NetworkAnonymizationKey(),
++      handles::kInvalidNetworkHandle, NetLogWithSource(), params);
++  const int rv = resolve_request_->Start(
++      base::BindOnce(&MasqueUdpProxy::OnResolved, base::Unretained(this)));
++  if (rv != ERR_IO_PENDING) {
++    OnResolved(rv);
++  }
++}
++
++void MasqueUdpProxy::OnResolved(int rv) {
++  if (rv == OK && resolve_request_->GetAddressResults().empty()) {
++    rv = ERR_NAME_NOT_RESOLVED;
++  }
++  if (rv == OK) {
++    addresses_ = resolve_request_->GetAddressResults();
++  }
++  resolve_request_.reset();
++  FinishResolve(rv);
++}
++
++void MasqueUdpProxy::FinishResolve(int rv) {
++  auto waiting = std::move(waiting_);
++  for (auto& callback : waiting) {
++    std::move(callback).Run(rv, addresses_);
++  }
++}
++
++void MasqueUdpProxy::StartProbe() {
++  if (state_ != State::kReady) {
++    state_ = State::kProbing;
++  }
++  // A tunnel with no targets: only the answer to the request matters.
++  probe_ = std::make_unique<MasqueUdpTunnel>(
++      /*accept_any=*/false, NetLogWithSource(),
++      base::BindOnce(&MasqueUdpProxy::OnProbeDone, weak_factory_.GetWeakPtr()),
++      base::DoNothing(), base::DoNothing(), base::DoNothing());
++}
++
++void MasqueUdpProxy::OnProbeDone(int rv) {
++  if (rv == OK) {
++    hostnames_ = probe_->hostnames();
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++      FROM_HERE, std::move(probe_));
++  if (rv == OK) {
++    state_ = State::kReady;
++    probe_failures_ = 0;
++    backoff_ = kFirstRetry;
++    TopUpWarm();
++    warm_timer_.Start(FROM_HERE, kWarmMaxAge / 5,
++                      base::BindRepeating(&MasqueUdpProxy::TopUpWarm,
++                                          base::Unretained(this)));
++    return;
++  }
++  // An answer other than a bind 101 is the proxy saying no; silence or a
++  // reset may be the network.
++  const bool refused = rv == ERR_TUNNEL_CONNECTION_FAILED ||
++                       rv == ERR_PROXY_AUTH_REQUESTED ||
++                       rv == ERR_INVALID_HTTP_RESPONSE;
++  if (refused || ++probe_failures_ >= kProbeAttempts) {
++    state_ = State::kUnsupported;
++    return;
++  }
++  state_ = State::kBackoff;
++  retry_timer_.Start(FROM_HERE, backoff_,
++                     base::BindOnce(&MasqueUdpProxy::StartProbe,
++                                    base::Unretained(this)));
++  backoff_ = std::min(backoff_ * 2, kMaxRetry);
++}
++
++std::unique_ptr<StreamSocket> MasqueUdpProxy::TakeWarmSocket() {
++  std::unique_ptr<StreamSocket> taken;
++  while (!warm_.empty() && !taken) {
++    Warm warm = std::move(warm_.back());
++    warm_.pop_back();
++    if (base::TimeTicks::Now() - warm.since < kWarmMaxAge &&
++        warm.socket->IsConnectedAndIdle()) {
++      taken = std::move(warm.socket);
++    }
++  }
++  TopUpWarm();
++  return taken;
++}
++
++void MasqueUdpProxy::TopUpWarm() {
++  std::erase_if(warm_, [](const Warm& warm) {
++    return base::TimeTicks::Now() - warm.since >= kWarmMaxAge ||
++           !warm.socket->IsConnectedAndIdle();
++  });
++  if (state_ != State::kReady) {
++    return;
++  }
++  while (warm_.size() + warming_.size() < kWarmSpares) {
++    warming_.push_back(
++        std::make_unique<MasqueProxyConnection>(NetLogWithSource()));
++    MasqueProxyConnection* connection = warming_.back().get();
++    connection->Start(base::BindOnce(&MasqueUdpProxy::OnWarmConnected,
++                                     weak_factory_.GetWeakPtr(), connection));
++  }
++}
++
++void MasqueUdpProxy::OnWarmConnected(MasqueProxyConnection* connection,
++                                     int rv,
++                                     std::unique_ptr<StreamSocket> socket) {
++  auto it = std::find_if(warming_.begin(), warming_.end(),
++                         [connection](const auto& c) {
++                           return c.get() == connection;
++                         });
++  if (it == warming_.end()) {
++    return;
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE,
++                                                             std::move(*it));
++  warming_.erase(it);
++  if (rv != OK || !socket) {
++    return;  // Tunnels connect on their own meanwhile.
++  }
++  Warm warm;
++  warm.socket = std::move(socket);
++  warm.since = base::TimeTicks::Now();
++  warm_.push_back(std::move(warm));
++}
++
++void MasqueUdpProxy::OnNetworkChanged(
++    NetworkChangeNotifier::ConnectionType type) {
++  warm_.clear();
++  warming_.clear();
++  if (type == NetworkChangeNotifier::CONNECTION_NONE) {
++    return;
++  }
++  if (state_ == State::kReady) {
++    TopUpWarm();
++    return;
++  }
++  IPAddress literal;
++  if (!literal.AssignFromIPLiteral(host_)) {
++    addresses_ = AddressList();
++  }
++  retry_timer_.Stop();
++  probe_failures_ = 0;
++  backoff_ = kFirstRetry;
++  StartProbe();
++}
++
++MasqueUdpTunnel::MasqueUdpTunnel(bool accept_any,
++                                 const NetLogWithSource& net_log,
++                                 CompletionOnceCallback on_open,
++                                 DatagramCallback on_datagram,
++                                 RefusedCallback on_refused,
++                                 CompletionOnceCallback on_close)
++    : accept_any_(accept_any),
++      net_log_(net_log),
++      on_open_(std::move(on_open)),
++      on_datagram_(std::move(on_datagram)),
++      on_refused_(std::move(on_refused)),
++      on_close_(std::move(on_close)) {
++  MasqueUdpProxy* proxy = MasqueUdpProxy::Get();
++  if (!proxy) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&MasqueUdpTunnel::Fail,
++                                  weak_factory_.GetWeakPtr(),
++                                  ERR_PROXY_CONNECTION_FAILED));
++    return;
++  }
++  handshake_timer_.Start(FROM_HERE, kHandshakeTimeout,
++                         base::BindOnce(&MasqueUdpTunnel::Fail,
++                                        base::Unretained(this), ERR_TIMED_OUT));
++  optimistic_ = proxy->state() == MasqueUdpProxy::State::kReady;
++  hostnames_ = optimistic_ && proxy->hostnames();
++  if (accept_any_) {
++    // The uncompressed context: datagrams from any sender come back on it.
++    uncompressed_id_ = next_id_;
++    next_id_ += 2;
++    std::vector<uint8_t> body;
++    PutVarint(body, uncompressed_id_);
++    body.push_back(0);
++    Enqueue(Capsule(kCompressionAssign, body), /*control=*/true);
++  }
++  std::unique_ptr<StreamSocket> warm =
++      optimistic_ ? proxy->TakeWarmSocket() : nullptr;
++  if (warm) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&MasqueUdpTunnel::OnConnected,
++                       weak_factory_.GetWeakPtr(), OK, std::move(warm)));
++    return;
++  }
++  connection_ = std::make_unique<MasqueProxyConnection>(net_log_);
++  connection_->Start(base::BindOnce(&MasqueUdpTunnel::OnConnected,
++                                    weak_factory_.GetWeakPtr()));
++}
++
++MasqueUdpTunnel::~MasqueUdpTunnel() = default;
++
++void MasqueUdpTunnel::OnConnected(int rv,
++                                  std::unique_ptr<StreamSocket> socket) {
++  if (connection_) {
++    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++        FROM_HERE, std::move(connection_));
++  }
++  if (rv != OK || !socket || !MasqueUdpProxy::Get()) {
++    Fail(rv != OK ? rv : ERR_PROXY_CONNECTION_FAILED);
++    return;
++  }
++  Start(std::move(socket));
++}
++
++void MasqueUdpTunnel::Start(std::unique_ptr<StreamSocket> socket) {
++  MasqueUdpProxy* proxy = MasqueUdpProxy::Get();
++  socket_ = std::move(socket);
++  state_ = State::kHandshake;
++  std::string request =
++      std::string("GET ") + kRequestPath + " HTTP/1.1\r\nHost: " +
++      HostPortPair(proxy->host(), proxy->port()).ToString() +
++      "\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n"
++      "Capsule-Protocol: ?1\r\nConnect-UDP-Bind: ?1\r\n"
++      "Connect-UDP-Bind-Hostnames: ?1\r\n";
++  if (!proxy->authorization().empty()) {
++    request += "Proxy-Authorization: " + proxy->authorization() + "\r\n";
++  }
++  request += "\r\n";
++  request_.assign(request.begin(), request.end());
++  auto weak = weak_factory_.GetWeakPtr();
++  DoWrite();
++  if (weak && socket_) {
++    DoRead();
++  }
++}
++
++bool MasqueUdpTunnel::CanWriteCapsules() const {
++  return state_ == State::kOpen ||
++         (optimistic_ && state_ == State::kHandshake);
++}
++
++int MasqueUdpTunnel::SendTo(const IPEndPoint& peer,
++                            const std::string& host,
++                            base::span<const uint8_t> payload) {
++  if (state_ == State::kClosed) {
++    return ERR_CONNECTION_CLOSED;
++  }
++  if (payload.size() > kMaxDatagram) {
++    return ERR_MSG_TOO_BIG;
++  }
++  std::vector<uint8_t> body;
++  auto it = contexts_.find(peer);
++  if (it != contexts_.end()) {
++    if (it->second.refused) {
++      return ERR_ADDRESS_UNREACHABLE;
++    }
++    PutVarint(body, it->second.id);
++  } else if (host.empty() && uncompressed_id_) {
++    PutVarint(body, uncompressed_id_);
++    PutAddress(body, peer);
++  } else {
++    // A context of its own: a name the proxy resolves, or one address.
++    if (contexts_.size() >= kMaxContexts) {
++      return ERR_ADDRESS_UNREACHABLE;
++    }
++    if (!host.empty() && (!hostnames_ || host.size() > 253)) {
++      return ERR_ADDRESS_UNREACHABLE;
++    }
++    const uint64_t id = next_id_;
++    next_id_ += 2;
++    std::vector<uint8_t> assign;
++    PutVarint(assign, id);
++    if (host.empty()) {
++      PutAddress(assign, peer);
++    } else {
++      assign.push_back(kIpVersionHostname);
++      assign.push_back(static_cast<uint8_t>(host.size()));
++      assign.insert(assign.end(), host.begin(), host.end());
++      assign.push_back(static_cast<uint8_t>(peer.port() >> 8));
++      assign.push_back(static_cast<uint8_t>(peer.port()));
++    }
++    Enqueue(Capsule(kCompressionAssign, assign), /*control=*/true);
++    contexts_[peer] = Context{id, false};
++    peers_[id] = peer;
++    PutVarint(body, id);
++  }
++  body.insert(body.end(), payload.begin(), payload.end());
++  if (queued_bytes_ + body.size() <= kMaxQueuedBytes) {
++    Enqueue(Capsule(kCapsuleDatagram, body), /*control=*/false);
++  }
++  // Otherwise lost, as a datagram on a full link would be.
++  if (CanWriteCapsules()) {
++    ScheduleWrite();
++  }
++  return OK;
++}
++
++void MasqueUdpTunnel::ScheduleWrite() {
++  // A write in flight takes the queue when it completes, and so does one
++  // already scheduled.
++  if (write_buf_ || write_scheduled_) {
++    return;
++  }
++  write_scheduled_ = true;
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (now >= window_start_ + kCoalesce) {
++    window_start_ = now;
++    writes_in_window_ = 0;
++  }
++  // Datagrams sent in the same task go out together either way; within the
++  // window, beyond kBurstWrites, they also wait for its end.
++  const base::TimeDelta delay = writes_in_window_ < kBurstWrites
++                                    ? base::TimeDelta()
++                                    : window_start_ + kCoalesce - now;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&MasqueUdpTunnel::OnWriteScheduled,
++                     weak_factory_.GetWeakPtr()),
++      delay);
++}
++
++void MasqueUdpTunnel::OnWriteScheduled() {
++  write_scheduled_ = false;
++  if (!CanWriteCapsules()) {
++    return;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (now >= window_start_ + kCoalesce) {
++    window_start_ = now;
++    writes_in_window_ = 0;
++  }
++  ++writes_in_window_;
++  DoWrite();
++}
++
++void MasqueUdpTunnel::Enqueue(std::vector<uint8_t> capsule, bool control) {
++  // A registration is never dropped: its datagrams would all be lost.
++  if (!control) {
++    queued_bytes_ += capsule.size();
++  }
++  write_queue_.push_back(std::move(capsule));
++}
++
++void MasqueUdpTunnel::DoWrite() {
++  while (!write_buf_ && socket_) {
++    std::vector<uint8_t> next;
++    if (!request_.empty()) {
++      next = std::move(request_);
++      request_.clear();
++    } else if (CanWriteCapsules() && !write_queue_.empty()) {
++      // Everything queued goes in one write.
++      while (!write_queue_.empty() && next.size() < 64 * 1024) {
++        std::vector<uint8_t>& front = write_queue_.front();
++        next.insert(next.end(), front.begin(), front.end());
++        write_queue_.pop_front();
++      }
++      queued_bytes_ -= std::min(queued_bytes_, next.size());
++      if (write_queue_.empty()) {
++        queued_bytes_ = 0;
++      }
++    } else {
++      return;
++    }
++    auto buf = base::MakeRefCounted<IOBufferWithSize>(next.size());
++    buf->span().copy_from(next);
++    write_buf_ = base::MakeRefCounted<DrainableIOBuffer>(buf, next.size());
++    if (!WriteSome()) {
++      return;
++    }
++  }
++}
++
++// Returns true when the buffer went out synchronously and whole.
++bool MasqueUdpTunnel::WriteSome() {
++  while (write_buf_ && write_buf_->BytesRemaining() > 0) {
++    const int rv = socket_->Write(
++        write_buf_.get(), write_buf_->BytesRemaining(),
++        base::BindOnce(&MasqueUdpTunnel::OnWriteDone,
++                       weak_factory_.GetWeakPtr()),
++        kMasqueAnnotation);
++    if (rv == ERR_IO_PENDING) {
++      return false;
++    }
++    if (rv < 0) {
++      Fail(rv);
++      return false;
++    }
++    write_buf_->DidConsume(rv);
++  }
++  write_buf_ = nullptr;
++  return true;
++}
++
++void MasqueUdpTunnel::OnWriteDone(int rv) {
++  if (rv < 0) {
++    Fail(rv);
++    return;
++  }
++  write_buf_->DidConsume(rv);
++  if (WriteSome()) {
++    DoWrite();
++  }
++}
++
++void MasqueUdpTunnel::DoRead() {
++  while (socket_ && state_ != State::kClosed) {
++    read_buf_ = base::MakeRefCounted<IOBufferWithSize>(kReadSize);
++    const int rv = socket_->Read(
++        read_buf_.get(), kReadSize,
++        base::BindOnce(&MasqueUdpTunnel::OnReadDone,
++                       weak_factory_.GetWeakPtr()));
++    if (rv == ERR_IO_PENDING || !HandleRead(rv)) {
++      return;
++    }
++  }
++}
++
++void MasqueUdpTunnel::OnReadDone(int rv) {
++  if (HandleRead(rv)) {
++    DoRead();
++  }
++}
++
++// Returns false when the tunnel closed or was destroyed.
++bool MasqueUdpTunnel::HandleRead(int rv) {
++  if (rv <= 0) {
++    Fail(rv == 0 ? (state_ == State::kOpen ? ERR_CONNECTION_CLOSED
++                                           : ERR_EMPTY_RESPONSE)
++                 : rv);
++    return false;
++  }
++  auto bytes = read_buf_->first(static_cast<size_t>(rv));
++  inbox_.insert(inbox_.end(), bytes.begin(), bytes.end());
++  read_buf_ = nullptr;
++  if (state_ == State::kHandshake && !ParseResponse()) {
++    return false;
++  }
++  if (state_ == State::kOpen && !ParseCapsules()) {
++    return false;
++  }
++  return state_ != State::kClosed;
++}
++
++bool MasqueUdpTunnel::ParseResponse() {
++  static constexpr uint8_t kEnd[] = {'\r', '\n', '\r', '\n'};
++  auto end = std::search(inbox_.begin(), inbox_.end(), std::begin(kEnd),
++                         std::end(kEnd));
++  if (end == inbox_.end()) {
++    if (inbox_.size() > kMaxResponseHead) {
++      Fail(ERR_INVALID_HTTP_RESPONSE);
++      return false;
++    }
++    return true;  // Not all of it yet.
++  }
++  const std::string head(inbox_.begin(), end);
++  inbox_.erase(inbox_.begin(), end + 4);
++  std::vector<std::string> lines = base::SplitStringUsingSubstr(
++      head, "\r\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  int status = 0;
++  if (lines.empty() || !base::StartsWith(lines[0], "HTTP/1.") ||
++      lines[0].size() < 12 ||
++      !base::StringToInt(lines[0].substr(9, 3), &status)) {
++    Fail(ERR_INVALID_HTTP_RESPONSE);
++    return false;
++  }
++  std::vector<std::pair<std::string, std::string>> headers;
++  for (size_t i = 1; i < lines.size(); ++i) {
++    const size_t colon = lines[i].find(':');
++    if (colon != std::string::npos) {
++      headers.emplace_back(
++          lines[i].substr(0, colon),
++          std::string(base::TrimWhitespaceASCII(lines[i].substr(colon + 1),
++                                                base::TRIM_ALL)));
++    }
++  }
++  // A 101 without Connect-UDP-Bind is plain CONNECT-UDP: one target only.
++  if (status != 101 || !HeaderTrue(headers, "Connect-UDP-Bind")) {
++    Fail(status == 407 ? ERR_PROXY_AUTH_REQUESTED
++                       : ERR_TUNNEL_CONNECTION_FAILED);
++    return false;
++  }
++  hostnames_ = HeaderTrue(headers, "Connect-UDP-Bind-Hostnames");
++  for (const auto& [key, value] : headers) {
++    if (base::EqualsCaseInsensitiveASCII(key, "Proxy-Public-Address")) {
++      std::string first = value.substr(0, value.find(','));
++      base::RemoveChars(first, "\" ", &public_address_);
++    }
++  }
++  handshake_timer_.Stop();
++  state_ = State::kOpen;
++  auto weak = weak_factory_.GetWeakPtr();
++  if (on_open_) {
++    std::move(on_open_).Run(OK);
++  }
++  if (!weak || state_ != State::kOpen) {
++    return false;
++  }
++  DoWrite();
++  return weak && state_ == State::kOpen;
++}
++
++bool MasqueUdpTunnel::ParseCapsules() {
++  struct Datagram {
++    IPEndPoint peer;
++    std::vector<uint8_t> payload;
++  };
++  std::vector<Datagram> datagrams;
++  base::span<const uint8_t> in(inbox_);
++  size_t used = 0;
++  while (used < in.size()) {
++    if (skip_ > 0) {
++      const size_t n = std::min<uint64_t>(skip_, in.size() - used);
++      used += n;
++      skip_ -= n;
++      continue;
++    }
++    uint64_t type = 0;
++    uint64_t length = 0;
++    const size_t a = GetVarint(in.subspan(used), &type);
++    if (!a) {
++      break;
++    }
++    const size_t b = GetVarint(in.subspan(used + a), &length);
++    if (!b) {
++      break;
++    }
++    const bool known = type == kCapsuleDatagram || type == kCompressionAssign ||
++                       type == kCompressionAck || type == kCompressionClose;
++    if (!known || length > kMaxDatagram + 32) {
++      used += a + b;
++      skip_ = length;
++      continue;
++    }
++    if (in.size() - used - a - b < length) {
++      break;
++    }
++    base::span<const uint8_t> body = in.subspan(used + a + b, length);
++    used += a + b + length;
++    if (type != kCapsuleDatagram) {
++      OnControl(type, body);
++      continue;
++    }
++    uint64_t id = 0;
++    const size_t c = GetVarint(body, &id);
++    if (!c) {
++      continue;
++    }
++    body = body.subspan(c);
++    if (id == uncompressed_id_ && id != 0) {
++      // IP version, address, port, then the payload.
++      if (body.empty() || (body[0] != 4 && body[0] != 6)) {
++        continue;
++      }
++      const size_t len = body[0] == 4 ? 4 : 16;
++      if (body.size() < 1 + len + 2) {
++        continue;
++      }
++      IPAddress address(body.subspan(size_t{1}, len));
++      const uint16_t port =
++          static_cast<uint16_t>((body[1 + len] << 8) | body[2 + len]);
++      auto payload = body.subspan(3 + len);
++      datagrams.push_back(
++          {IPEndPoint(address, port),
++           std::vector<uint8_t>(payload.begin(), payload.end())});
++      continue;
++    }
++    auto peer = peers_.find(id);
++    if (peer != peers_.end()) {
++      datagrams.push_back(
++          {peer->second, std::vector<uint8_t>(body.begin(), body.end())});
++    }
++  }
++  inbox_.erase(inbox_.begin(), inbox_.begin() + used);
++  auto weak = weak_factory_.GetWeakPtr();
++  for (const auto& datagram : datagrams) {
++    on_datagram_.Run(datagram.peer, datagram.payload);
++    if (!weak) {
++      return false;
++    }
++  }
++  return true;
++}
++
++void MasqueUdpTunnel::OnControl(uint64_t type, base::span<const uint8_t> body) {
++  uint64_t id = 0;
++  if (!GetVarint(body, &id) || type != kCompressionClose) {
++    return;  // ACK: the context was already in use.
++  }
++  if (id == uncompressed_id_) {
++    // No datagrams from strangers: every target gets a context of its own.
++    uncompressed_id_ = 0;
++    return;
++  }
++  auto peer = peers_.find(id);
++  if (peer == peers_.end()) {
++    return;
++  }
++  contexts_[peer->second].refused = true;
++  on_refused_.Run(peer->second);
++}
++
++void MasqueUdpTunnel::Fail(int rv) {
++  if (state_ == State::kClosed) {
++    return;
++  }
++  state_ = State::kClosed;
++  handshake_timer_.Stop();
++  socket_.reset();
++  write_buf_ = nullptr;
++  request_.clear();
++  write_queue_.clear();
++  queued_bytes_ = 0;
++  auto weak = weak_factory_.GetWeakPtr();
++  if (on_open_) {
++    std::move(on_open_).Run(rv);
++    if (!weak) {
++      return;
++    }
++  }
++  if (on_close_) {
++    std::move(on_close_).Run(rv);
++  }
++}
++
++}  // namespace net

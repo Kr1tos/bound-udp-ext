@@ -1,0 +1,22 @@
+[package]
+name = "bound-udp-ext"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Reference client and server for the extensions to bound UDP proxying in HTTP (draft-shkret-masque-bound-udp-ext), with built-in benchmarks"
+keywords = ["masque", "connect-udp", "proxy", "udp", "http"]
+categories = ["network-programming"]
+publish = false
+
+# Standalone: not part of any enclosing workspace.
+[workspace]
+
+[dependencies]
+base64 = "0.22"
+httparse = "1"
+rand = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+[profile.release]
+debug = false
