@@ -1,7 +1,7 @@
 ---
 title: "Extensions to Bound UDP Proxying in HTTP for Proxies and Tunnels"
 abbrev: "Bound UDP Extensions"
-docname: draft-shkret-masque-bound-udp-ext-00
+docname: draft-shkret-masque-bound-udp-ext-01
 category: std
 submissiontype: IETF
 ipr: trust200902
@@ -15,7 +15,7 @@ keyword:
   - tunnel
 stand_alone: yes
 pi: [toc, sortrefs, symrefs]
-date: 2026-12-07
+date: 2026-12-08
 venue:
   group: "Multiplexed Application Substrate over QUIC Encryption"
   type: "Working Group"
@@ -408,21 +408,42 @@ for that path: one round trip, plus resolution and the target's response.
 receiving COMPRESSION_ACK, but those datagrams may be dropped. That makes
 early sending useless where it matters most, on contexts that take time to
 set up. This document makes early sending dependable for host name
-contexts:
+contexts, within limits that bound the memory a proxy spends on it:
 
 * A client MAY send datagrams on a host name context immediately after its
   COMPRESSION_ASSIGN.
 
-* While the proxy resolves the name, it MUST hold datagrams received on
-  that context, in order, until it holds 8 datagrams or 16384 bytes of
-  payload, whichever comes first. It MAY hold more. Datagrams beyond its
-  limit MAY be dropped.
+* While the proxy resolves the name, it holds datagrams received on that
+  context, in order.
+
+* The proxy MUST limit the datagrams it holds per context, and the total
+  payload it holds per tunnel, across all contexts whose registration has
+  not completed. The per-context limit MUST allow at least 8 datagrams and
+  16384 bytes of payload. The per-tunnel limit MUST allow at least 65536
+  bytes of payload. The proxy chooses its limits and does not exceed
+  them.
+
+* A datagram that would exceed either limit is dropped when it arrives.
+  Datagrams already held are never dropped to make room for later ones.
 
 * When the registration succeeds, the proxy MUST send the held datagrams to
   the resolved target, in order, before any datagram received later on the
   same context.
 
-* When the registration fails, the proxy MUST discard the held datagrams.
+* When the registration fails, or the context is closed before it
+  completes, the proxy MUST discard the held datagrams and release the
+  space they used.
+
+A client therefore knows how much it can send early: datagrams are not
+dropped for lack of space as long as each pending context has at most 8
+datagrams and 16384 bytes outstanding, and the tunnel at most 65536 bytes
+in all.
+
+A proxy limits the number of names it resolves at the same time, per
+tunnel and per client ({{security}}). It MAY delay the resolution of a
+registration beyond that limit until an earlier one completes, or reject
+the registration with RATE_LIMITED. Datagrams for a delayed registration
+are held under the limits above.
 
 Over HTTP/1.1 and HTTP/2, capsules arrive in order, so a datagram never
 precedes the registration of its context. Over HTTP/3, a datagram sent in
@@ -430,8 +451,10 @@ a QUIC DATAGRAM frame can overtake the COMPRESSION_ASSIGN carried on the
 request stream. The proxy then cannot know yet that the datagram belongs
 to a host name context. A proxy that negotiated host names SHOULD hold
 datagrams that carry an unknown even Context ID for a short time, such as
-one round-trip time, under the same limits, as {{RFC9298}} allows. A
-client that needs the guarantee of this section for its first datagram
+one round-trip time, and then discard those that no registration has
+claimed. Such datagrams count against the per-tunnel limit; once a
+registration claims them, they also count against its per-context limit.
+A client that needs the guarantee of this section for its first datagram
 can send it as a DATAGRAM capsule on the stream instead.
 
 ## Context Errors {#context-error}
@@ -1015,9 +1038,11 @@ Resolution on the proxy:
   RESOLUTION_FAILED and are not retried by the proxy.
 
 Held datagrams:
-: The memory held for pending registrations is bounded per context by
-  {{pending}}, and per tunnel by the context limit. A proxy MUST cap the
-  number of contexts that can be resolving at the same time.
+: The memory held for pending registrations, including datagrams with an
+  unknown Context ID over HTTP/3, is bounded per tunnel by the limit of
+  {{pending}}, however many contexts are pending. A client cannot make the
+  proxy hold more by opening more contexts. A proxy MUST cap the number of
+  contexts that can be resolving at the same time.
 
 Context limits:
 : A proxy MUST limit the number of open contexts per tunnel, as {{LISTEN}}
@@ -1162,9 +1187,10 @@ ShardX Proxy Client:
   base protocol over HTTP/1.1 and cleartext HTTP/2, and over TLS (HTTP/1.1
   and HTTP/2) on the same port. Implemented extensions:
   * host name registrations, with all three IP Version values;
-  * held datagrams (limits 8 datagrams and 64 KiB per context);
-  * CONTEXT_ERROR, with all codes except TARGET_UNREACHABLE and
-    RATE_LIMITED;
+  * held datagrams (limits 8 datagrams and 64 KiB per context, 64 KiB per
+    tunnel), with at most 64 names resolving per tunnel and RATE_LIMITED
+    beyond;
+  * CONTEXT_ERROR, with all codes except TARGET_UNREACHABLE;
   * CONTEXT_ADDRESS;
   * Proxy-UDP-Idle-Timeout, without the `ctx` parameter, because contexts
     are not closed for idleness on their own;
@@ -1374,6 +1400,16 @@ proxy acknowledges it again ({{resumption}}):
 
 > **RFC Editor's Note:** Please remove this section prior to publication.
 
+## Since draft-shkret-masque-bound-udp-ext-00
+{:numbered="false"}
+
+* Datagrams held before a registration completes: a mandatory per-tunnel
+  limit on held payload (at least 65536 bytes), covering pending contexts
+  and, over HTTP/3, datagrams with an unknown Context ID; a datagram beyond
+  a limit is dropped on arrival, and held ones are never evicted.
+  Registrations beyond the limit on concurrent resolutions are delayed or
+  rejected with RATE_LIMITED.
+
 ## draft-shkret-masque-bound-udp-ext-00
 {:numbered="false"}
 
@@ -1385,3 +1421,6 @@ proxy acknowledges it again ({{resumption}}):
 The base protocol is the work of the authors of {{LISTEN}} and of
 RFC 9298 and RFC 9297. This document only adds what operating proxies on
 top of them has shown to be missing.
+
+Thanks to Yunpeng Li, whose review led to the per-tunnel limit on held
+datagrams.

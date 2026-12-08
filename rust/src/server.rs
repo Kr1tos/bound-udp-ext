@@ -63,6 +63,11 @@ impl Default for Config {
 /// Datagrams held per context while its name resolves, and per tunnel while it waits to resume.
 const HELD_DATAGRAMS: usize = 8;
 const HELD_BYTES: usize = 64 * 1024;
+/// Payload held per tunnel across all contexts whose name is resolving; a datagram beyond it is
+/// dropped on arrival, and held ones are never evicted.
+const TUNNEL_HELD_BYTES: usize = 64 * 1024;
+/// Names resolved at the same time per tunnel; registrations beyond it get RATE_LIMITED.
+const MAX_RESOLVING: usize = 64;
 const PARKED_DATAGRAMS: usize = 32;
 const MAX_CAPSULE: usize = 65_535 + 64;
 const WRITE_BATCH: usize = 16 * 1024;
@@ -312,6 +317,10 @@ struct State {
     resumed: bool,
     /// Host name contexts (their address was resolved by the proxy, not given by the client).
     named: HashSet<u64>,
+    /// Payload held across all contexts whose name is resolving (at most [`TUNNEL_HELD_BYTES`]).
+    held_pending: usize,
+    /// Contexts whose name is resolving (at most [`MAX_RESOLVING`]).
+    resolving: usize,
     /// Highest client Context ID registered: on a resumed tunnel, a registration of a lower ID that
     /// is not open repeats one already closed (client IDs increase on resumable tunnels).
     max_client_id: u64,
@@ -451,7 +460,9 @@ async fn serve(
         .map(|(id, _)| *id)
         .collect();
     for id in resolving {
-        st.ctxs.remove(&id);
+        if let Some(Ctx::Resolving(_, bytes)) = st.ctxs.remove(&id) {
+            st.release(bytes);
+        }
         st.abandoned.push(id);
     }
     end
@@ -511,6 +522,12 @@ impl State {
         Some(wire::datagram(id, Some(src), payload))
     }
 
+    /// A resolving context ended (resolved, failed, closed or lost): its held payload is freed.
+    fn release(&mut self, bytes: usize) {
+        self.held_pending -= bytes;
+        self.resolving -= 1;
+    }
+
     fn refuse(out: &mut Vec<u8>, id: u64, code: ErrorCode) {
         out.extend(wire::context_error(id, code));
         out.extend(wire::id_capsule(wire::COMPRESSION_CLOSE, id));
@@ -537,8 +554,12 @@ impl State {
                         let _ = socket.send_to(rest, *a).await;
                     }
                     Some(Ctx::Resolving(q, bytes)) => {
-                        if q.len() < HELD_DATAGRAMS && *bytes + rest.len() <= HELD_BYTES {
+                        if q.len() < HELD_DATAGRAMS
+                            && *bytes + rest.len() <= HELD_BYTES
+                            && self.held_pending + rest.len() <= TUNNEL_HELD_BYTES
+                        {
                             *bytes += rest.len();
+                            self.held_pending += rest.len();
                             q.push(rest.to_vec());
                         }
                     }
@@ -564,7 +585,8 @@ impl State {
                         self.by_addr.remove(&a);
                     }
                     Some(Ctx::Uncompressed) => self.uncompressed = None,
-                    _ => {}
+                    Some(Ctx::Resolving(_, bytes)) => self.release(bytes),
+                    None => {}
                 }
             }
             _ => {} // COMPRESSION_ACK (the proxy opens no contexts) and unknown types: ignored
@@ -642,8 +664,11 @@ impl State {
                     Self::refuse(out, id, ErrorCode::ContextLimit);
                 } else if self.denied(&name, cfg) {
                     Self::refuse(out, id, ErrorCode::PolicyDenied);
+                } else if self.resolving >= MAX_RESOLVING {
+                    Self::refuse(out, id, ErrorCode::RateLimited);
                 } else {
                     self.ctxs.insert(id, Ctx::Resolving(Vec::new(), 0));
+                    self.resolving += 1;
                     let tx = res_tx.clone();
                     tokio::spawn(async move {
                         let res = tokio::net::lookup_host((name.as_str(), port)).await.and_then(|mut it| {
@@ -671,9 +696,10 @@ impl State {
         let Some(Ctx::Resolving(..)) = self.ctxs.get(&id) else {
             return;
         }; // closed meanwhile
-        let Some(Ctx::Resolving(queue, _)) = self.ctxs.remove(&id) else {
+        let Some(Ctx::Resolving(queue, bytes)) = self.ctxs.remove(&id) else {
             return;
         };
+        self.release(bytes);
         let addr = match res {
             Ok(a) => a,
             Err(_) => return Self::refuse(out, id, ErrorCode::ResolutionFailed),
@@ -694,5 +720,127 @@ impl State {
         for payload in queue {
             let _ = socket.send_to(&payload, addr).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(id: u64) -> Assign {
+        Assign {
+            id,
+            target: Target::Name {
+                name: "held.invalid".into(),
+                port: 7,
+                family: Family::Any,
+            },
+        }
+    }
+
+    /// The body of a DATAGRAM capsule (Context ID and payload).
+    fn body(id: u64, payload: &[u8]) -> Vec<u8> {
+        let c = wire::datagram(id, None, payload);
+        let (_, a) = wire::get_varint(&c).unwrap();
+        let (_, b) = wire::get_varint(&c[a..]).unwrap();
+        c[a + b..].to_vec()
+    }
+
+    fn held(st: &State, id: u64) -> usize {
+        match st.ctxs.get(&id) {
+            Some(Ctx::Resolving(q, _)) => q.len(),
+            _ => panic!("context {id} is not resolving"),
+        }
+    }
+
+    #[tokio::test]
+    async fn held_datagrams_are_capped_per_tunnel() {
+        let cfg = Config::default();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Resolutions are never delivered: every context stays pending.
+        let (res_tx, _res_rx) = mpsc::unbounded_channel();
+        let mut st = State::default();
+        let mut out = Vec::new();
+        let ids: Vec<u64> = (1..=8).map(|i| i * 2).collect();
+        for &id in &ids {
+            st.on_assign(name(id), &mut out, &res_tx, &cfg, false).unwrap();
+        }
+        let payload = [0u8; 4000];
+        for &id in &ids {
+            for _ in 0..4 {
+                st.on_capsule(
+                    wire::DATAGRAM,
+                    &body(id, &payload),
+                    &socket,
+                    &mut out,
+                    &res_tx,
+                    &cfg,
+                    true,
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        // 16 datagrams (64 000 bytes) fit the tunnel; the 17th would exceed 65 536 and every later
+        // one is dropped on arrival, although each context is far below its own limit.
+        let counts: Vec<usize> = ids.iter().map(|&id| held(&st, id)).collect();
+        assert_eq!(counts, [4, 4, 4, 4, 0, 0, 0, 0]);
+        assert_eq!(st.held_pending, 16 * 4000);
+        assert!(out.is_empty(), "nothing refused or acknowledged yet");
+
+        // Closing a pending context frees its space for others; held datagrams are not evicted.
+        st.on_capsule(
+            wire::COMPRESSION_CLOSE,
+            &[2],
+            &socket,
+            &mut out,
+            &res_tx,
+            &cfg,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.held_pending, 12 * 4000);
+        assert_eq!(st.resolving, 7);
+        st.on_capsule(
+            wire::DATAGRAM,
+            &body(10, &payload),
+            &socket,
+            &mut out,
+            &res_tx,
+            &cfg,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(held(&st, 10), 1);
+        assert_eq!(held(&st, 4), 4);
+
+        // A failed resolution releases its datagrams too.
+        st.on_resolved(4, Err(io::Error::other("no such name")), &socket, &mut out, &cfg)
+            .await;
+        assert_eq!(st.held_pending, 9 * 4000);
+        assert_eq!(st.resolving, 6);
+    }
+
+    #[tokio::test]
+    async fn resolutions_beyond_the_limit_are_rate_limited() {
+        let cfg = Config::default();
+        let (res_tx, _res_rx) = mpsc::unbounded_channel();
+        let mut st = State::default();
+        let mut out = Vec::new();
+        for i in 1..=MAX_RESOLVING as u64 {
+            st.on_assign(name(i * 2), &mut out, &res_tx, &cfg, false).unwrap();
+        }
+        assert!(out.is_empty());
+        let id = (MAX_RESOLVING as u64 + 1) * 2;
+        st.on_assign(name(id), &mut out, &res_tx, &cfg, false).unwrap();
+        let mut want = wire::context_error(id, ErrorCode::RateLimited);
+        want.extend(wire::id_capsule(wire::COMPRESSION_CLOSE, id));
+        assert_eq!(out, want);
+        assert_eq!(st.resolving, MAX_RESOLVING);
     }
 }
