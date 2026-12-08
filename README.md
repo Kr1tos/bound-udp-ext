@@ -71,14 +71,6 @@ Measured time to the first reply, ms, median ([measurements](https://datatracker
 Both drafts build on [draft-ietf-masque-connect-udp-listen](https://datatracker.ietf.org/doc/draft-ietf-masque-connect-udp-listen/)
 ("Proxying Bound UDP in HTTP"), whose wire format they keep unchanged.
 
-## Building the drafts
-
-```sh
-gem install kramdown-rfc
-pip install xml2rfc
-./build.sh                                          # out/<docname>.xml, .txt, .html
-```
-
 ## Rust
 
 ```sh
