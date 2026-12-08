@@ -56,7 +56,7 @@ informative:
     title: "Multi-Target UDP Proxying for Proxies and Tunnels: Motivation and Measurements"
     target: https://datatracker.ietf.org/doc/draft-shkret-masque-bound-udp-motivation/
     seriesinfo:
-      Internet-Draft: draft-shkret-masque-bound-udp-motivation-00
+      Internet-Draft: draft-shkret-masque-bound-udp-motivation-01
     author:
       - name: Igor Shkret
     date: 2026-12

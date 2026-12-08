@@ -1,7 +1,7 @@
 ---
 title: "Multi-Target UDP Proxying for Proxies and Tunnels: Motivation and Measurements"
 abbrev: "Bound UDP Motivation"
-docname: draft-shkret-masque-bound-udp-motivation-00
+docname: draft-shkret-masque-bound-udp-motivation-01
 category: info
 submissiontype: IETF
 ipr: trust200902
@@ -15,7 +15,7 @@ keyword:
   - tunnel
 stand_alone: yes
 pi: [toc, sortrefs, symrefs]
-date: 2026-12-07
+date: 2026-12-09
 venue:
   group: "Multiplexed Application Substrate over QUIC Encryption"
   type: "Working Group"
@@ -34,7 +34,7 @@ normative:
     title: "Extensions to Bound UDP Proxying in HTTP for Proxies and Tunnels"
     target: https://datatracker.ietf.org/doc/draft-shkret-masque-bound-udp-ext/
     seriesinfo:
-      Internet-Draft: draft-shkret-masque-bound-udp-ext-00
+      Internet-Draft: draft-shkret-masque-bound-udp-ext-01
     author:
       - name: Igor Shkret
     date: 2026-12
@@ -159,14 +159,16 @@ Overhead per target:
   its own TLS handshake when the proxy uses TLS.
 
 Latency for each new target:
-: A datagram sent optimistically before the response arrives may be lost
-  if the request is rejected. Before the first reliable datagram, the
-  client therefore waits one round trip to the proxy (HTTP/2, HTTP/3), or
-  two to three round trips when each target needs a new HTTP/1.1 connection,
-  with or without TLS. On the paths these proxies serve, client-to-proxy
-  round trips are often 150 to 300 ms. Every new target then waits that
-  long, which is most visible in DNS, QUIC connection establishment and
-  ICE checks, the operations that contact the most targets.
+: Over HTTP/2 and HTTP/3, a new target need not cost a round trip.
+  {{RFC9298}} allows the client to send datagrams optimistically, so the
+  request, the target and the first datagram, such as a QUIC Initial, can
+  leave in one flight. That datagram is lost if the request is rejected,
+  and a proxy may drop datagrams that arrive before it has processed the
+  request; a client that cannot accept either waits one round trip for the
+  response. Over HTTP/1.1, which cannot multiplex, each target needs a new
+  connection, so a new target costs at least the TCP handshake, and the
+  TLS handshake when the proxy uses TLS. On the paths these proxies serve,
+  client-to-proxy round trips are often 150 to 300 ms.
 
 A different public port for every target:
 : Each request is served from its own proxy socket. Every target therefore
@@ -285,9 +287,19 @@ the proxy and the target itself respond immediately.
 |-----------|----------------------|------------------------|------------------|
 | No connection to the proxy yet, cleartext | 4 | 2 | 2 |
 | No connection to the proxy yet, TLS 1.3 | 5 | 3 | 3 |
-| Connection to the proxy open, new target | 4 (new association) or 0 | 2 to 3 (HTTP/1.1, new connection), 1 (HTTP/2, HTTP/3) | 0 |
+| Connection to the proxy open, new target | 4 (new association) or 0 | 2 to 3 (HTTP/1.1, new connection), 1 (HTTP/2, HTTP/3; 0 with optimistic datagrams) | 0 |
 | New target known only by name | 0 (name in datagram) | as above | 0 (host name registration) |
 {: #setup-table title="Round trips before the first datagram to a new target"}
+
+The CONNECT-UDP column counts a client that waits for the response before
+sending, as the clients in {{measurements}} do. {{RFC9298}} also allows
+optimistic datagrams, sent with the request. Such a client saves one round
+trip in every row of that column, and reaches a new target over an open
+HTTP/2 or HTTP/3 connection without waiting, at the risk of losing the
+first datagram if the request is rejected ({{single-target}}). For
+latency alone, CONNECT-UDP over HTTP/2 or HTTP/3 then matches extended
+bound UDP. What remains is the per-target overhead and the different
+public address for every target.
 
 For SOCKS5, the second-to-last row reads 0 when the client reuses an
 existing association, and 4 when it needs a new one. For extended bound UDP,
@@ -304,7 +316,7 @@ Measured values for all four protocols, at client-to-proxy round trips of
 | Feature | SOCKS5 UDP ASSOCIATE | CONNECT-UDP (RFC 9298) | Bound UDP (listen-16) | With the extensions |
 |---------|----------------------|------------------------|-----------------------|---------------|
 | Targets per tunnel | many | one | many | many |
-| Round trips to the first datagram (cleartext, new connection) | 4 | 2 for each target | 2 | 2 |
+| Round trips to the first datagram (cleartext, new connection, client waits for the response) | 4 | 2 for each target ({{setup-cost}}) | 2 | 2 |
 | Where datagrams travel | separate UDP port, unencrypted | in the HTTP connection | in the HTTP connection | in the HTTP connection |
 | Datagram authentication | client IP only | HTTP stream | HTTP stream | HTTP stream |
 | Shares a connection with TCP tunnels | no | HTTP/2, HTTP/3 | HTTP/2, HTTP/3 | HTTP/2, HTTP/3 |
@@ -418,8 +430,10 @@ read as follows:
 
 * **CONNECT-UDP (RFC 9298)** needs a new request, which over HTTP/1.1 means
   a new connection, for every target. B therefore never improves on A: 2.4
-  times the lower bound at 50 ms RTT, and 2.8 times at 230 ms. C is fast
-  only because the client opens 20 connections in parallel. The cost is 20
+  times the lower bound at 50 ms RTT, and 2.8 times at 230 ms. Over HTTP/2
+  or HTTP/3 with optimistic datagrams, which this setup does not measure, B
+  would reach the lower bound. C is fast only because the client opens 20
+  connections in parallel. The cost is 20
   TCP connections, 20 proxy sockets and 20 different public ports, which
   makes the proxy an address-dependent NAT ({{single-target}}).
 
@@ -529,6 +543,16 @@ This document has no IANA actions.
 {:numbered="false"}
 
 > **RFC Editor's Note:** Please remove this section prior to publication.
+
+## Since draft-shkret-masque-bound-udp-motivation-00
+{:numbered="false"}
+
+* Corrected the latency of CONNECT-UDP {{RFC9298}} for a new target: with
+  optimistic datagrams over HTTP/2 or HTTP/3 it does not cost a round
+  trip. The setup-cost table now states that it counts clients that wait
+  for the response, and the per-target cost is described as overhead and
+  a different public address rather than latency. Thanks to Ben Schwartz.
+* The reference to {{EXT}} now points to -01.
 
 ## draft-shkret-masque-bound-udp-motivation-00
 {:numbered="false"}
